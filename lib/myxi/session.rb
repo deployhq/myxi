@@ -35,7 +35,11 @@ module Myxi
       Myxi.logger.debug "[#{id}] Connection opened"
       send_text_data({:event => 'Welcome', :payload => {:id => id}}.to_json)
       begin
-        @queue = Myxi.channel.queue("", :exclusive => true)
+        # auto_delete: an exclusive queue only goes away with its connection, so
+        # without it a channel-only failure would leave the queue and its bindings
+        # behind. auto_delete removes it once its consumer goes, including when the
+        # channel closes.
+        @queue = Myxi.channel.queue("", :exclusive => true, :auto_delete => true)
       rescue NoMethodError
         # This exception may be raised when something goes very wrong with the RabbitMQ connection
         # Unfortunately the only practical solution is to restart the client
@@ -230,7 +234,7 @@ module Myxi
       begin
         delete_queue
         while callback = @closure_callbacks.shift
-          callback.call(self)
+          run_closure_callback(callback)
         end
       ensure
         super
@@ -251,8 +255,16 @@ module Myxi
 
     private
 
-    # Best effort. RabbitMQ removes an exclusive queue by itself once its channel or
-    # connection closes, which is exactly when deleting it here fails.
+    # close can run from a timer (touch, shutdown), where an exception would stop the
+    # server's event loop. Log a failing callback and carry on with the rest.
+    def run_closure_callback(callback)
+      callback.call(self)
+    rescue StandardError => e
+      Myxi.logger.error "[#{id}] Close callback failed: #{e.class}: #{e.message}"
+    end
+
+    # Best effort. RabbitMQ removes the queue by itself once its channel (auto_delete)
+    # or connection (exclusive) closes, which is exactly when deleting it here fails.
     def delete_queue
       return unless @queue
       @queue.delete if @queue.channel.open?
