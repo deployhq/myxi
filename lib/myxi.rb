@@ -22,14 +22,26 @@ module Myxi
     # RABBITMQ_URL environment variable.
     #
     def bunny
+      drop_inherited_connection!
       @bunny ||= begin
         require 'bunny'
         bunny = Bunny.new(ENV['RABBITMQ_URL'])
         bunny.start
+        @bunny_pid = Process.pid
         bunny
       end
     end
-    attr_writer :bunny
+
+    #
+    # Use the given session from now on. The channel and exchanges belong to the
+    # previous session, so they go too and are recreated on it on first use.
+    #
+    def bunny=(session)
+      @bunny = session
+      @bunny_pid = Process.pid
+      @channel = nil
+      @exchanges = nil
+    end
 
     #
     # Return a channel which this process can always use. A channel RabbitMQ has
@@ -37,6 +49,7 @@ module Myxi
     # restore) never reopens, so replace it rather than keep failing on it.
     #
     def channel
+      drop_inherited_connection!
       if @channel.nil? || !@channel.open?
         @exchanges = nil
         @channel = bunny.create_channel
@@ -56,6 +69,23 @@ module Myxi
         end
       end
     end
+
+    #
+    # A forked process inherits its parent's session, channel and exchanges, all
+    # of which write on the parent's socket. Over TLS the first such write
+    # corrupts the parent's connection (the encryption state lives in each
+    # process's memory), so a fork drops them -- without closing them, which
+    # would write on that socket too -- and connects afresh on first use.
+    #
+    def drop_inherited_connection!
+      return unless @bunny_pid && @bunny_pid != Process.pid
+
+      @bunny = nil
+      @bunny_pid = nil
+      @channel = nil
+      @exchanges = nil
+    end
+    private :drop_inherited_connection!
 
     #
     # Push data to a given
