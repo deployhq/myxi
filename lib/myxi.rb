@@ -1,4 +1,5 @@
 require 'logger'
+require 'monitor'
 require 'myxi/exchange'
 require 'myxi/railtie' if defined?(Rails)
 
@@ -6,6 +7,12 @@ module Myxi
   class << self
 
     class Error < StandardError; end
+
+    # Guards the session, channel and exchanges, so a thread can never pick up
+    # one of them while another is replacing it (after a fork, or when the
+    # channel was closed). Reentrant: #exchanges calls #channel, which calls
+    # #bunny, on the same thread.
+    CONNECTION_LOCK = Monitor.new
 
     #
     # Return a logger
@@ -22,13 +29,15 @@ module Myxi
     # RABBITMQ_URL environment variable.
     #
     def bunny
-      drop_inherited_connection!
-      @bunny ||= begin
-        require 'bunny'
-        bunny = Bunny.new(ENV['RABBITMQ_URL'])
-        bunny.start
-        @bunny_pid = Process.pid
-        bunny
+      CONNECTION_LOCK.synchronize do
+        drop_inherited_connection!
+        @bunny ||= begin
+          require 'bunny'
+          bunny = Bunny.new(ENV['RABBITMQ_URL'])
+          bunny.start
+          @bunny_pid = Process.pid
+          bunny
+        end
       end
     end
 
@@ -37,10 +46,12 @@ module Myxi
     # previous session, so they go too and are recreated on it on first use.
     #
     def bunny=(session)
-      @bunny = session
-      @bunny_pid = Process.pid
-      @channel = nil
-      @exchanges = nil
+      CONNECTION_LOCK.synchronize do
+        @bunny = session
+        @bunny_pid = Process.pid
+        @channel = nil
+        @exchanges = nil
+      end
     end
 
     #
@@ -49,23 +60,27 @@ module Myxi
     # restore) never reopens, so replace it rather than keep failing on it.
     #
     def channel
-      drop_inherited_connection!
-      if @channel.nil? || !@channel.open?
-        @exchanges = nil
-        @channel = bunny.create_channel
+      CONNECTION_LOCK.synchronize do
+        drop_inherited_connection!
+        if @channel.nil? || !@channel.open?
+          @exchanges = nil
+          @channel = bunny.create_channel
+        end
+        @channel
       end
-      @channel
     end
 
     #
     # Store a bool of configured exchanges, bound to the current channel
     #
     def exchanges
-      current_channel = channel
-      @exchanges ||= begin
-        Myxi::Exchange::EXCHANGES.keys.inject({}) do |hash, name|
-          hash[name.to_sym] = current_channel.direct(name.to_s)
-          hash
+      CONNECTION_LOCK.synchronize do
+        current_channel = channel
+        @exchanges ||= begin
+          Myxi::Exchange::EXCHANGES.keys.inject({}) do |hash, name|
+            hash[name.to_sym] = current_channel.direct(name.to_s)
+            hash
+          end
         end
       end
     end
@@ -76,6 +91,8 @@ module Myxi
     # corrupts the parent's connection (the encryption state lives in each
     # process's memory), so a fork drops them -- without closing them, which
     # would write on that socket too -- and connects afresh on first use.
+    #
+    # Call with CONNECTION_LOCK held.
     #
     def drop_inherited_connection!
       return unless @bunny_pid && @bunny_pid != Process.pid
