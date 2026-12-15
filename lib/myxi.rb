@@ -44,13 +44,16 @@ module Myxi
     #
     # Use the given session from now on. The channel and exchanges belong to the
     # previous session, so they go too and are recreated on it on first use.
+    # The owner is recorded before the session is stored: a fork from another
+    # thread (which does not take the lock) can happen between the two, and a
+    # child must never see the new session without an owner to compare against.
     #
     def bunny=(session)
       CONNECTION_LOCK.synchronize do
-        @bunny = session
         @bunny_pid = Process.pid
         @channel = nil
         @exchanges = nil
+        @bunny = session
       end
     end
 
