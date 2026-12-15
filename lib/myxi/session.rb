@@ -35,7 +35,11 @@ module Myxi
       Myxi.logger.debug "[#{id}] Connection opened"
       send_text_data({:event => 'Welcome', :payload => {:id => id}}.to_json)
       begin
-        @queue = Myxi.channel.queue("", :exclusive => true)
+        # auto_delete: an exclusive queue only goes away with its connection, so
+        # without it a channel-only failure would leave the queue and its bindings
+        # behind. auto_delete removes it once its consumer goes, including when the
+        # channel closes.
+        @queue = Myxi.channel.queue("", :exclusive => true, :auto_delete => true)
       rescue NoMethodError
         # This exception may be raised when something goes very wrong with the RabbitMQ connection
         # Unfortunately the only practical solution is to restart the client
@@ -197,6 +201,14 @@ module Myxi
     # should verify that subscriptions are still valid etc...
     #
     def touch
+      # A queue whose channel has closed (a RabbitMQ reconnect or channel error) never
+      # delivers again. Close the session so the client reconnects onto a working one.
+      if @queue && !@queue.channel.open?
+        Myxi.logger.info "[#{id}] Closing session: its RabbitMQ channel is closed"
+        close
+        return
+      end
+
       subscriptions.each do |exchange_name, routing_keys|
         if exchange = Myxi::Exchange::EXCHANGES[exchange_name.to_sym]
           routing_keys.each do |routing_key|
@@ -210,16 +222,23 @@ module Myxi
     end
 
     #
-    # Called when the connection for this session is closed
+    # Called when the connection for this session is closed. Idempotent, and the
+    # socket is always released: if it stayed registered, the selector would keep
+    # reporting the dead socket as readable and call this again on every pass.
     #
     def close
+      return if @closed
+      @closed = true
       Myxi.logger.debug "[#{id}] Session closed"
       @event_loop.sessions.delete(self)
-      @queue.delete if @queue
-      while callback = @closure_callbacks.shift
-        callback.call(self)
+      begin
+        delete_queue
+        while callback = @closure_callbacks.shift
+          run_closure_callback(callback)
+        end
+      ensure
+        super
       end
-      super
     end
 
     #
@@ -232,6 +251,25 @@ module Myxi
     def send_text_data(data)
       sender = WebSocket::Frame::Outgoing::Server.new(version: @handshake.version, data: data, type: :text)
       write(sender.to_s)
+    end
+
+    private
+
+    # close can run from a timer (touch, shutdown), where an exception would stop the
+    # server's event loop. Log a failing callback and carry on with the rest.
+    def run_closure_callback(callback)
+      callback.call(self)
+    rescue StandardError => e
+      Myxi.logger.error "[#{id}] Close callback failed: #{e.class}: #{e.message}"
+    end
+
+    # Best effort. RabbitMQ removes the queue by itself once its channel (auto_delete)
+    # or connection (exclusive) closes, which is exactly when deleting it here fails.
+    def delete_queue
+      return unless @queue
+      @queue.delete if @queue.channel.open?
+    rescue StandardError => e
+      Myxi.logger.info "[#{id}] Could not delete queue #{@queue.name}: #{e.class}: #{e.message}"
     end
 
   end
