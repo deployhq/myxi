@@ -181,6 +181,19 @@ Myxi.bunny = Bunny.new("amqp://username:password@somehost/vhost")
 Myxi.bunny.start
 ```
 
+A forked process never uses its parent's session: writing on the parent's
+connection from a child breaks it (outright over TLS). On first use after a
+fork, Myxi drops the inherited session, channel and exchanges without closing
+them, and connects afresh through `RABBITMQ_URL`. If your session differs from
+that URL (another broker, other credentials or TLS options), assign a new one
+in each child right after forking, typically in your process manager's or job
+runner's after-fork hook:
+
+```ruby
+Myxi.bunny = Bunny.new("amqp://username:password@somehost/vhost")
+Myxi.bunny.start
+```
+
 ## Client-side Usage
 
 You can connect to the web socket server itself using any web socket client that
