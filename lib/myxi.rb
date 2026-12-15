@@ -98,15 +98,20 @@ module Myxi
     # process's memory), so a fork drops them -- without closing them, which
     # would write on that socket too -- and connects afresh on first use.
     #
+    # The owner goes last: a fork from another thread (which does not take the
+    # lock) can interrupt this, and a grandchild that still sees an owner that
+    # is not itself drops whatever is left; one that saw no owner would keep
+    # the inherited channel and exchanges.
+    #
     # Call with CONNECTION_LOCK held.
     #
     def drop_inherited_connection!
       return unless @bunny_pid && @bunny_pid != Process.pid
 
       @bunny = nil
-      @bunny_pid = nil
       @channel = nil
       @exchanges = nil
+      @bunny_pid = nil
     end
     private :drop_inherited_connection!
 
